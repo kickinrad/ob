@@ -59,6 +59,8 @@ export interface HttpAppDeps {
   readonly config?: Config;
   /** Override default logger (tests). */
   readonly logger?: Logger;
+  /** Aborted when shutdown starts; closes open MCP event streams. */
+  readonly shutdownSignal?: AbortSignal;
 }
 
 function buildVaultLookup(cfg: Config): (slug: string) => VaultDescriptor | null {
@@ -136,7 +138,14 @@ export function buildHttpApp(deps: HttpAppDeps = {}): Hono {
     mountFolderRoutes(app, routeDeps);
     mountSearchRoutes(app, routeDeps);
     // Mount BEFORE the catch-all error handler / notFound below.
-    app.route("/mcp", buildMcpRoutes({ ...routeDeps, logger }));
+    app.route(
+      "/mcp",
+      buildMcpRoutes({
+        ...routeDeps,
+        logger,
+        ...(deps.shutdownSignal !== undefined && { shutdownSignal: deps.shutdownSignal }),
+      }),
+    );
   }
 
   app.onError((err, c) => {

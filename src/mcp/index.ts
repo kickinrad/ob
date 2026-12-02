@@ -98,6 +98,12 @@ export interface McpRoutesDeps extends VaultServiceDeps {
    * so they can assert the header without parsing the SDK's `randomUUID`.
    */
   readonly randomUUID?: () => string;
+  /**
+   * Aborted when the server starts shutting down. Every open session is then
+   * closed, which ends its event stream: an idle GET stream would otherwise
+   * hold Bun's graceful `stop()` until the shutdown timeout.
+   */
+  readonly shutdownSignal?: AbortSignal;
 }
 
 /**
@@ -341,6 +347,13 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
   const newSessionId = deps.randomUUID ?? ((): string => crypto.randomUUID());
   /** LRU-ordered by insertion: the first key is the least recently used. */
   const scopeSurfaces = new Map<string, McpSurface>();
+  deps.shutdownSignal?.addEventListener(
+    "abort",
+    () => {
+      for (const { transport } of [...sessions.values()]) void transport.close();
+    },
+    { once: true },
+  );
 
   /**
    * Resolve the scope carried by THIS request's URL, or the rejection
