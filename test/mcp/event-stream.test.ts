@@ -14,6 +14,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Logger } from "../../src/log.ts";
 import { makeMcpFixture } from "./helpers.ts";
 
@@ -72,22 +73,34 @@ function within<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
   return Promise.race([p, new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
 }
 
+/** Reject with `what` if `p` has not settled within `ms`. */
+function deadline<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`timed out: ${what}`)), ms)),
+  ]);
+}
+
+/** Generous for a busy machine, and still well under a hanging GET's 10 s. */
+const PROMPT_MS = 3000;
+
 describe("GET /mcp event stream over a socket", () => {
   test("headers arrive at once and the stream outlives the idle timeout while tools/list answers", async () => {
     const url = await serve();
     const headers = await initialize(url);
 
-    const get = await within(
+    const get = await deadline(
       fetch(url, { headers: { ...headers, accept: "text/event-stream" } }),
-      500,
-      undefined,
+      PROMPT_MS,
+      "GET headers",
     );
-    expect(get?.status).toBe(200);
-    expect(get?.headers.get("content-type")).toContain("text/event-stream");
-    const reader = (get as Response).body?.getReader();
+    expect(get.status).toBe(200);
+    expect(get.headers.get("content-type")).toContain("text/event-stream");
+    const reader = get.body?.getReader();
     if (reader === undefined) throw new Error("GET has no body");
     cleanup.push(() => reader.cancel());
-    const first = await within(reader.read(), 500, { done: true, value: undefined });
+    const first = await deadline(reader.read(), PROMPT_MS, "first frame");
+    expect(first.done).toBe(false);
     expect(new TextDecoder().decode(first.value)).toBe(": open\n\n");
 
     // Hold the stream past the server's 1 s idle timeout, which Bun enforces within about 2 s.
@@ -104,7 +117,7 @@ describe("GET /mcp event stream over a socket", () => {
     // Still open: a read either yields a frame or is still pending, never `done`.
     const next = await within(reader.read(), 200, { done: false, value: undefined });
     expect(next.done).toBe(false);
-  }, 10_000);
+  }, 15_000);
 
   test("DELETE closes the session and ends the stream without a close failure", async () => {
     const warnings: string[] = [];
@@ -119,19 +132,41 @@ describe("GET /mcp event stream over a socket", () => {
         warnings.push(`${msg} ${JSON.stringify(fields ?? {})}`);
       },
     };
+    // Make every `close()` fire `onclose`, as SDK 1.29.0 and earlier did.
+    // Newer SDKs guard the second call, which would hide a close path that
+    // re-enters itself.
+    const proto = WebStandardStreamableHTTPServerTransport.prototype;
+    const guarded = proto.close;
+    proto.close = function (this: WebStandardStreamableHTTPServerTransport): Promise<void> {
+      const closed = guarded.call(this);
+      this.onclose?.();
+      return closed;
+    };
+    cleanup.push(() => {
+      proto.close = guarded;
+    });
+
     const url = await serve(logger);
     const headers = await initialize(url);
     const get = await fetch(url, { headers: { ...headers, accept: "text/event-stream" } });
     const reader = get.body?.getReader();
     if (reader === undefined) throw new Error("GET has no body");
+    await deadline(reader.read(), PROMPT_MS, "first frame");
 
     const del = await fetch(url, { method: "DELETE", headers });
     expect(del.status).toBe(200);
 
-    // Drain to the end of the stream.
-    let done = false;
-    while (!done) done = (await within(reader.read(), 2000, { done: true, value: undefined })).done;
+    // The stream must really end; a timeout fails the test.
+    let end = await deadline(reader.read(), PROMPT_MS, "end of stream");
+    while (!end.done) end = await deadline(reader.read(), PROMPT_MS, "end of stream");
+
+    const stale = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    });
+    expect(stale.status).toBe(404);
     await Bun.sleep(50);
     expect(warnings).toEqual([]);
-  }, 10_000);
+  }, 15_000);
 });
