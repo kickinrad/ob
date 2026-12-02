@@ -67,6 +67,8 @@ export interface McpFixtureOptions {
   readonly slugs?: readonly string[];
   /** Monotonic clock for request budgets (grep). */
   readonly clock?: () => number;
+  /** Logger for the HTTP app (defaults to silent). */
+  readonly logger?: Logger;
 }
 
 export async function makeMcpFixture(opts: McpFixtureOptions = {}): Promise<McpFixture> {
@@ -123,7 +125,7 @@ export async function makeMcpFixture(opts: McpFixtureOptions = {}): Promise<McpF
     supervisor,
     indexer,
     config: cfg,
-    logger: silent(),
+    logger: opts.logger ?? silent(),
     ...(opts.clock !== undefined && { clock: opts.clock }),
   });
 
