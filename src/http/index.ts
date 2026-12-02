@@ -68,6 +68,8 @@ export interface HttpAppDeps {
   readonly logger?: Logger;
   /** Monotonic clock for request budgets (tests); defaults to `monotonicNow`. */
   readonly clock?: () => number;
+  /** Aborted when shutdown starts; closes open MCP event streams. */
+  readonly shutdownSignal?: AbortSignal;
 }
 
 function buildVaultLookup(cfg: Config): (slug: string) => VaultDescriptor | null {
@@ -149,7 +151,14 @@ export function buildHttpApp(deps: HttpAppDeps = {}): Hono {
     mountTagRoutes(app, routeDeps);
     mountGrepRoutes(app, routeDeps);
     // Mount BEFORE the catch-all error handler / notFound below.
-    app.route("/mcp", buildMcpRoutes({ ...routeDeps, logger }));
+    app.route(
+      "/mcp",
+      buildMcpRoutes({
+        ...routeDeps,
+        logger,
+        ...(deps.shutdownSignal !== undefined && { shutdownSignal: deps.shutdownSignal }),
+      }),
+    );
   }
 
   app.onError((err, c) => {

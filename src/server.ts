@@ -48,7 +48,9 @@ export interface StartOptions {
  */
 export function startServer(opts: StartOptions): RunningServer {
   const log = opts.logger ?? createLogger({ level: opts.config.logLevel });
+  const shuttingDown = new AbortController();
   const app = buildHttpApp({
+    shutdownSignal: shuttingDown.signal,
     supervisor: opts.supervisor,
     indexer: opts.indexer,
     config: opts.config,
@@ -72,6 +74,7 @@ export function startServer(opts: StartOptions): RunningServer {
   const shutdown = (): Promise<void> => {
     if (shutdownPromise !== undefined) return shutdownPromise;
     log.info("server shutting down");
+    shuttingDown.abort();
     // Listener, supervisor and indexer stops are independent — run them in
     // parallel and surface any combined failure. If we awaited the listener
     // first and it rejected, the supervisor would never get a chance to

@@ -124,6 +124,49 @@ describe("startServer", () => {
     await a;
   });
 
+  test("shutdown completes promptly while a client holds an MCP GET stream open", async () => {
+    const running = startServer({
+      config: baseConfig(),
+      supervisor: fakeSupervisor(),
+      indexer: readyIndexer(),
+      logger: silentLogger(),
+    });
+    const url = `http://${running.server.hostname}:${running.server.port}/mcp`;
+    const init = await fetch(url, {
+      method: "POST",
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "t", version: "0" },
+        },
+      }),
+    });
+    await init.text();
+    const get = await fetch(url, {
+      headers: {
+        accept: "text/event-stream",
+        "mcp-session-id": init.headers.get("mcp-session-id") ?? "",
+        "mcp-protocol-version": "2025-06-18",
+      },
+    });
+    const reader = get.body?.getReader();
+    if (reader === undefined) throw new Error("GET has no body");
+    await reader.read();
+
+    const started = performance.now();
+    await running.shutdown();
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect((await reader.read()).done).toBe(true);
+  }, 15_000);
+
   test("uses default logger when none supplied", async () => {
     const originalWrite = process.stdout.write.bind(process.stdout);
     process.stdout.write = (() => true) as unknown as typeof process.stdout.write;
