@@ -290,6 +290,44 @@ function rejectUnknownVault(c: Context, slug: string): Response {
   );
 }
 
+/** The slice of Bun's `Server` this module uses. */
+interface BunServerLike {
+  timeout?(request: Request, seconds: number): void;
+}
+
+function isEventStream(res: Response): boolean {
+  return (
+    res.status === 200 &&
+    res.body !== null &&
+    (res.headers.get("content-type") ?? "").startsWith("text/event-stream")
+  );
+}
+
+/** An SSE comment line, which clients ignore. */
+const OPEN_FRAME = new TextEncoder().encode(": open\n\n");
+
+/**
+ * Bun sends a streamed response's status line and headers but holds back the
+ * blank line that ends them until the first body byte. An idle event stream
+ * would never finish its headers, so a client waiting on them hangs. Writing
+ * one comment frame first completes the headers at once. Cancelling the
+ * returned body still cancels the SDK's stream through the pipe.
+ */
+function withOpenFrame(res: Response): Response {
+  const body = (res.body as ReadableStream<Uint8Array>).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      start(controller): void {
+        controller.enqueue(OPEN_FRAME);
+      },
+    }),
+  );
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
 /**
  * Build a Hono sub-app exposing `POST/GET/DELETE /mcp`. Mount on the main
  * app via `app.route("/mcp", buildMcpRoutes(deps))`.
@@ -524,7 +562,13 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
     const key = resolved === undefined ? undefined : scopeKey(resolved.scope);
     const pair = pairFor(sid, key);
     if (pair === undefined) return rejectUnknownSession(c);
-    return pair.transport.handleRequest(c.req.raw);
+    const res = await pair.transport.handleRequest(c.req.raw);
+    if (c.req.method !== "GET" || !isEventStream(res)) return res;
+    // An idle event stream is long-lived by design, so Bun's per-request
+    // idle timeout must not cut it. `c.env` is the `Bun.serve` server when
+    // Bun drives the app, and absent under `app.request`.
+    (c.env as BunServerLike | undefined)?.timeout?.(c.req.raw, 0);
+    return withOpenFrame(res);
   }
 
   /** Resolve the scope first; a rejection never reaches the handler. */

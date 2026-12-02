@@ -65,6 +65,8 @@ export interface McpFixture {
 export interface McpFixtureOptions {
   readonly label?: string;
   readonly slugs?: readonly string[];
+  /** Logger for the HTTP app (defaults to silent). */
+  readonly logger?: Logger;
 }
 
 export async function makeMcpFixture(opts: McpFixtureOptions = {}): Promise<McpFixture> {
@@ -117,7 +119,12 @@ export async function makeMcpFixture(opts: McpFixtureOptions = {}): Promise<McpF
     ),
   );
 
-  const app = buildHttpApp({ supervisor, indexer, config: cfg, logger: silent() });
+  const app = buildHttpApp({
+    supervisor,
+    indexer,
+    config: cfg,
+    logger: opts.logger ?? silent(),
+  });
 
   // Pre-build the same VaultServiceDeps used inside the route mount so tests
   // can exercise tools and the registry directly.
