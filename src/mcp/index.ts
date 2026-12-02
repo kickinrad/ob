@@ -454,6 +454,19 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
   }
 
   /**
+   * Drop the pair BEFORE closing its server. `server.close()` closes the
+   * transport, whose `onclose` lands back here; with the pair already gone
+   * that re-entry is a no-op. Closing first recursed until the stack
+   * overflowed on SDK versions whose `transport.close()` has no closed guard.
+   */
+  function closeSession(id: string): void {
+    const pair = sessions.get(id);
+    if (pair === undefined) return;
+    sessions.delete(id);
+    disposeServer(pair.server);
+  }
+
+  /**
    * Create a fresh transport + server pair, register it under its session
    * id once `onsessioninitialized` fires, and bind the cleanup callbacks.
    * The pair is held in `sessions` until the SDK fires `onsessionclosed`
@@ -476,21 +489,14 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
       onsessioninitialized: (id: string): void => {
         sessions.set(id, { transport, server, scopeKey: key });
       },
-      onsessionclosed: (id: string): void => {
-        const pair = sessions.get(id);
-        if (pair !== undefined) disposeServer(pair.server);
-        sessions.delete(id);
-      },
+      onsessionclosed: closeSession,
     });
     transport.onclose = (): void => {
       // `sessionId` is set on the transport once initialization completes; if
       // the transport closes before that (e.g. an error before the first
       // response) there's nothing in the map to drop and no separate server
       // cleanup to do — the unbound `server` reference will be GC'd.
-      if (transport.sessionId === undefined) return;
-      const pair = sessions.get(transport.sessionId);
-      if (pair !== undefined) disposeServer(pair.server);
-      sessions.delete(transport.sessionId);
+      if (transport.sessionId !== undefined) closeSession(transport.sessionId);
     };
     transport.onerror = (e: Error): void => {
       deps.logger?.warn("mcp transport error", { error: e.message });
