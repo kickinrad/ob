@@ -19,7 +19,7 @@ import { buildHashEmbedder } from "../../src/embeddings/fake.ts";
 import { buildHttpApp } from "../../src/http/index.ts";
 import { type Indexer, startIndexer } from "../../src/indexer/index.ts";
 import type { Logger } from "../../src/log.ts";
-import { buildToolRegistry } from "../../src/mcp/index.ts";
+import { type McpShutdown, buildToolRegistry } from "../../src/mcp/index.ts";
 import { type ResourceHandler, buildResourceHandler } from "../../src/mcp/resources.ts";
 import { type ToolRegistry, buildMcpServer } from "../../src/mcp/server.ts";
 import type { ToolDefinition } from "../../src/mcp/tool.ts";
@@ -69,6 +69,8 @@ export interface McpFixtureOptions {
   readonly clock?: () => number;
   /** Logger for the HTTP app (defaults to silent). */
   readonly logger?: Logger;
+  /** Shutdown phases for the MCP routes. */
+  readonly mcpShutdown?: McpShutdown;
 }
 
 export async function makeMcpFixture(opts: McpFixtureOptions = {}): Promise<McpFixture> {
@@ -126,6 +128,7 @@ export async function makeMcpFixture(opts: McpFixtureOptions = {}): Promise<McpF
     indexer,
     config: cfg,
     logger: opts.logger ?? silent(),
+    ...(opts.mcpShutdown !== undefined && { mcpShutdown: opts.mcpShutdown }),
     ...(opts.clock !== undefined && { clock: opts.clock }),
   });
 

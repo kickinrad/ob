@@ -100,12 +100,20 @@ export interface McpRoutesDeps extends VaultServiceDeps {
    * so they can assert the header without parsing the SDK's `randomUUID`.
    */
   readonly randomUUID?: () => string;
-  /**
-   * Aborted when the server starts shutting down. Every open session is then
-   * closed, which ends its event stream: an idle GET stream would otherwise
-   * hold Bun's graceful `stop()` until the shutdown timeout.
-   */
-  readonly shutdownSignal?: AbortSignal;
+  /** Server shutdown phases; see `McpShutdown`. */
+  readonly shutdown?: McpShutdown;
+}
+
+/**
+ * Two shutdown phases. When `started` aborts, every standalone GET event
+ * stream ends and new ones are refused: an idle stream would otherwise hold
+ * Bun's graceful `stop()` until the shutdown timeout. Requests in flight,
+ * tool calls included, keep running so Bun can drain them. When `drained`
+ * aborts, after `stop()` resolves, every session is closed.
+ */
+export interface McpShutdown {
+  readonly started: AbortSignal;
+  readonly drained: AbortSignal;
 }
 
 /**
@@ -268,6 +276,18 @@ function rejectUnknownSession(c: Context): Response {
   );
 }
 
+/** A new event stream asked for while the server drains for shutdown. */
+function rejectShuttingDown(c: Context): Response {
+  return c.json(
+    {
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Service Unavailable: server is shutting down" },
+      id: null,
+    },
+    503,
+  );
+}
+
 /**
  * A scope whose prefix does not validate — traversal, an encoded separator, a
  * malformed escape, a hidden segment — or whose root is (or sits under) a
@@ -351,10 +371,24 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
   const newSessionId = deps.randomUUID ?? ((): string => crypto.randomUUID());
   /** LRU-ordered by insertion: the first key is the least recently used. */
   const scopeSurfaces = new Map<string, McpSurface>();
-  deps.shutdownSignal?.addEventListener(
+  deps.shutdown?.started.addEventListener(
     "abort",
     () => {
-      for (const { transport } of [...sessions.values()]) void transport.close();
+      for (const { transport } of sessions.values()) transport.closeStandaloneSSEStream();
+    },
+    { once: true },
+  );
+  deps.shutdown?.drained.addEventListener(
+    "abort",
+    () => {
+      for (const [id, { transport }] of [...sessions]) {
+        transport.close().catch((e: unknown) => {
+          deps.logger?.warn("mcp session close failed", {
+            sessionId: id,
+            error: e instanceof Error ? e.message : String(e),
+          });
+        });
+      }
     },
     { once: true },
   );
@@ -592,6 +626,9 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
     const key = resolved === undefined ? undefined : scopeKey(resolved.scope);
     const pair = pairFor(sid, key);
     if (pair === undefined) return rejectUnknownSession(c);
+    if (c.req.method === "GET" && deps.shutdown?.started.aborted === true) {
+      return rejectShuttingDown(c);
+    }
     const res = await pair.transport.handleRequest(c.req.raw);
     if (c.req.method !== "GET" || !isEventStream(res)) return res;
     // An idle event stream is long-lived by design, so Bun's per-request

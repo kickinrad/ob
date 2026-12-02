@@ -33,7 +33,7 @@ import { Hono } from "hono";
 import { type Config, DEFAULT_SYNC_HEALTH } from "../config/index.ts";
 import type { Indexer, IndexerStatus } from "../indexer/index.ts";
 import { type Logger, createLogger } from "../log.ts";
-import { buildMcpRoutes } from "../mcp/index.ts";
+import { type McpShutdown, buildMcpRoutes } from "../mcp/index.ts";
 import { type Supervisor, isAllRunning, unhealthyVaults } from "../obsidian/index.ts";
 import type { VaultDescriptor, VaultServiceDeps } from "../vault/files.ts";
 import { startingIndexerStatus } from "../vault/status.ts";
@@ -68,8 +68,8 @@ export interface HttpAppDeps {
   readonly logger?: Logger;
   /** Monotonic clock for request budgets (tests); defaults to `monotonicNow`. */
   readonly clock?: () => number;
-  /** Aborted when shutdown starts; closes open MCP event streams. */
-  readonly shutdownSignal?: AbortSignal;
+  /** Server shutdown phases for the MCP routes. */
+  readonly mcpShutdown?: McpShutdown;
 }
 
 function buildVaultLookup(cfg: Config): (slug: string) => VaultDescriptor | null {
@@ -156,7 +156,7 @@ export function buildHttpApp(deps: HttpAppDeps = {}): Hono {
       buildMcpRoutes({
         ...routeDeps,
         logger,
-        ...(deps.shutdownSignal !== undefined && { shutdownSignal: deps.shutdownSignal }),
+        ...(deps.mcpShutdown !== undefined && { shutdown: deps.mcpShutdown }),
       }),
     );
   }
