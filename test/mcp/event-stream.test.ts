@@ -169,4 +169,60 @@ describe("GET /mcp event stream over a socket", () => {
     await Bun.sleep(50);
     expect(warnings).toEqual([]);
   }, 15_000);
+
+  test("a session whose close rejects is logged and the others still close", async () => {
+    const warnings: { msg: string; fields: unknown }[] = [];
+    const logger: Logger = {
+      trace: () => undefined,
+      debug: () => undefined,
+      info: () => undefined,
+      warn: (msg, fields) => {
+        warnings.push({ msg, fields });
+      },
+      error: () => undefined,
+    };
+    const started = new AbortController();
+    const drained = new AbortController();
+    const fx = await makeMcpFixture({
+      label: "mcp-close",
+      logger,
+      mcpShutdown: { started: started.signal, drained: drained.signal },
+    });
+    cleanup.push(fx.stop);
+    const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: fx.app.fetch });
+    cleanup.push(() => server.stop(true));
+    const url = `http://127.0.0.1:${server.port}/mcp`;
+    const a = await initialize(url);
+    const b = await initialize(url);
+
+    const proto = WebStandardStreamableHTTPServerTransport.prototype;
+    const original = proto.close;
+    let calls = 0;
+    proto.close = function (this: WebStandardStreamableHTTPServerTransport): Promise<void> {
+      calls += 1;
+      return calls === 1 ? Promise.reject(new Error("boom")) : original.call(this);
+    };
+    cleanup.push(() => {
+      proto.close = original;
+    });
+
+    started.abort();
+    const refused = await fetch(url, { headers: { ...b, accept: "text/event-stream" } });
+    expect(refused.status).toBe(503);
+    drained.abort();
+    await Bun.sleep(50);
+
+    expect(warnings).toEqual([
+      {
+        msg: "mcp session close failed",
+        fields: { sessionId: a["mcp-session-id"], error: "boom" },
+      },
+    ]);
+    const stale = await fetch(url, {
+      method: "POST",
+      headers: b,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }),
+    });
+    expect(stale.status).toBe(404);
+  }, 15_000);
 });

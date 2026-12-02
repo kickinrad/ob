@@ -88,6 +88,32 @@ function baseConfig(overrides: Partial<Config> = {}): Config {
   return cfg;
 }
 
+/** Initialize an MCP session on `url`; returns the headers later requests need. */
+async function openMcpSession(url: string): Promise<Record<string, string>> {
+  const accept = "application/json, text/event-stream";
+  const init = await fetch(url, {
+    method: "POST",
+    headers: { accept, "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "t", version: "0" },
+      },
+    }),
+  });
+  await init.text();
+  return {
+    accept,
+    "content-type": "application/json",
+    "mcp-session-id": init.headers.get("mcp-session-id") ?? "",
+    "mcp-protocol-version": "2025-06-18",
+  };
+}
+
 describe("startServer", () => {
   test("listens, /healthz responds 200, shutdown resolves", async () => {
     const running = startServer({
@@ -128,39 +154,68 @@ describe("startServer", () => {
       logger: silentLogger(),
     });
     const url = `http://${running.server.hostname}:${running.server.port}/mcp`;
-    const init = await fetch(url, {
-      method: "POST",
-      headers: {
-        accept: "application/json, text/event-stream",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2025-06-18",
-          capabilities: {},
-          clientInfo: { name: "t", version: "0" },
-        },
-      }),
-    });
-    await init.text();
-    const get = await fetch(url, {
-      headers: {
-        accept: "text/event-stream",
-        "mcp-session-id": init.headers.get("mcp-session-id") ?? "",
-        "mcp-protocol-version": "2025-06-18",
-      },
-    });
+    const headers = await openMcpSession(url);
+    const get = await fetch(url, { headers: { ...headers, accept: "text/event-stream" } });
+    expect(get.status).toBe(200);
+    expect(get.headers.get("content-type")).toContain("text/event-stream");
     const reader = get.body?.getReader();
     if (reader === undefined) throw new Error("GET has no body");
-    await reader.read();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe(": open\n\n");
 
     const started = performance.now();
     await running.shutdown();
     expect(performance.now() - started).toBeLessThan(2000);
     expect((await reader.read()).done).toBe(true);
+  }, 15_000);
+
+  test("a tool call in flight when shutdown starts still gets its response", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let entered: () => void = () => undefined;
+    const searching = new Promise<void>((r) => {
+      entered = r;
+    });
+    const indexer: Indexer = {
+      ...readyIndexer(),
+      search: async (): Promise<SearchHit[]> => {
+        entered();
+        await gate;
+        return [];
+      },
+    };
+    const running = startServer({
+      config: baseConfig(),
+      supervisor: fakeSupervisor(),
+      indexer,
+      logger: silentLogger(),
+    });
+    const url = `http://${running.server.hostname}:${running.server.port}/mcp`;
+    const headers = await openMcpSession(url);
+    const call = fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "search", arguments: { vault: "v", query: "q" } },
+      }),
+    });
+    await searching;
+
+    const stopped = running.shutdown();
+    await Bun.sleep(100);
+    release();
+
+    const res = await call;
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { id: number; result?: { isError?: boolean } };
+    expect(body.id).toBe(7);
+    expect(body.result?.isError).not.toBe(true);
+    await stopped;
   }, 15_000);
 
   test("uses default logger when none supplied", async () => {

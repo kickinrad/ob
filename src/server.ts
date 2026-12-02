@@ -48,9 +48,10 @@ export interface StartOptions {
  */
 export function startServer(opts: StartOptions): RunningServer {
   const log = opts.logger ?? createLogger({ level: opts.config.logLevel });
-  const shuttingDown = new AbortController();
+  const started = new AbortController();
+  const drained = new AbortController();
   const app = buildHttpApp({
-    shutdownSignal: shuttingDown.signal,
+    mcpShutdown: { started: started.signal, drained: drained.signal },
     supervisor: opts.supervisor,
     indexer: opts.indexer,
     config: opts.config,
@@ -74,7 +75,7 @@ export function startServer(opts: StartOptions): RunningServer {
   const shutdown = (): Promise<void> => {
     if (shutdownPromise !== undefined) return shutdownPromise;
     log.info("server shutting down");
-    shuttingDown.abort();
+    started.abort();
     // Listener, supervisor and indexer stops are independent — run them in
     // parallel and surface any combined failure. If we awaited the listener
     // first and it rejected, the supervisor would never get a chance to
@@ -82,7 +83,9 @@ export function startServer(opts: StartOptions): RunningServer {
     const attempt = withTimeout(
       (async (): Promise<void> => {
         const results = await Promise.allSettled([
-          Promise.resolve().then(() => server.stop()),
+          Promise.resolve()
+            .then(() => server.stop())
+            .finally(() => drained.abort()),
           opts.supervisor.stop(),
           opts.indexer.stop(),
         ]);
