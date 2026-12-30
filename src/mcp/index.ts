@@ -54,6 +54,7 @@
 
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { type Context, Hono } from "hono";
 import type { Indexer } from "../indexer/index.ts";
 import type { Logger } from "../log.ts";
@@ -255,6 +256,17 @@ function rejectMissingSession(c: Context): Response {
     {
       jsonrpc: "2.0",
       error: { code: -32000, message: "Bad Request: Mcp-Session-Id header is required" },
+      id: null,
+    },
+    400,
+  );
+}
+
+function rejectNotInitialized(c: Context): Response {
+  return c.json(
+    {
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Bad Request: Server not initialized" },
       id: null,
     },
     400,
@@ -597,10 +609,16 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
         return rejectInvalidScope(c);
       }
     }
-    // No session id → assume `initialize`. We can't cheaply discriminate
-    // here without parsing the body, so we let the slow path through; if
-    // the body isn't `initialize` the SDK returns its 400 "Server not
-    // initialized" envelope on the freshly created transport.
+    // Newer clients probe with `server/discover` before they `initialize`, so
+    // answer any other sessionless request without building a server for it.
+    // An unparseable body goes on to the SDK, which owns that error.
+    const body: unknown = await c.req.raw
+      .clone()
+      .json()
+      .catch(() => undefined);
+    if (body !== undefined && ![body].flat().some((m) => isInitializeRequest(m))) {
+      return rejectNotInitialized(c);
+    }
     const transport = await createPair(resolved, key);
     return transport.handleRequest(c.req.raw);
   }

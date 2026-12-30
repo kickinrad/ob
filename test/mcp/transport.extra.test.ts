@@ -6,6 +6,7 @@
  */
 
 import { afterEach, expect, test } from "bun:test";
+import { Protocol } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { makeMcpFixture } from "./helpers.ts";
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -179,4 +180,77 @@ test("transport.onerror logs to the configured logger", async () => {
   const body = (await r.json()) as { error: { code: number } };
   expect(body.error.code).toBe(-32700);
   expect(warns.some((w) => w.includes("mcp transport error"))).toBe(true);
+});
+
+test("a sessionless server/discover probe gets the 400 without a warning or a server", async () => {
+  const warns: string[] = [];
+  const quiet = () => undefined;
+  const fx = await makeMcpFixture({
+    label: "tx-discover",
+    logger: { trace: quiet, debug: quiet, info: quiet, error: quiet, warn: (m) => warns.push(m) },
+  });
+  cleanup.push(fx.stop);
+  const connect = Protocol.prototype.connect;
+  let servers = 0;
+  Protocol.prototype.connect = function (...args) {
+    servers++;
+    return connect.apply(this, args);
+  };
+  cleanup.push(async () => {
+    Protocol.prototype.connect = connect;
+  });
+  const r = await fx.app.request("/mcp", {
+    method: "POST",
+    headers: { accept: ACCEPT, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }),
+  });
+  expect(r.status).toBe(400);
+  expect(await r.json()).toEqual({
+    jsonrpc: "2.0",
+    error: { code: -32000, message: "Bad Request: Server not initialized" },
+    id: null,
+  });
+  expect(warns).toEqual([]);
+  expect(servers).toBe(0);
+});
+
+test("a server whose close rejects on DELETE is logged", async () => {
+  const warns: { msg: string; fields: unknown }[] = [];
+  const quiet = () => undefined;
+  const fx = await makeMcpFixture({
+    label: "tx-close",
+    logger: {
+      trace: quiet,
+      debug: quiet,
+      info: quiet,
+      error: quiet,
+      warn: (msg, fields) => warns.push({ msg, fields }),
+    },
+  });
+  cleanup.push(fx.stop);
+  const init = await fx.app.request("/mcp", {
+    method: "POST",
+    headers: { accept: ACCEPT, "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "t", version: "0" },
+      },
+    }),
+  });
+  const close = Protocol.prototype.close;
+  Protocol.prototype.close = () => Promise.reject(new Error("boom"));
+  cleanup.push(async () => {
+    Protocol.prototype.close = close;
+  });
+  await fx.app.request("/mcp", {
+    method: "DELETE",
+    headers: { "mcp-session-id": init.headers.get("mcp-session-id") ?? "" },
+  });
+  await Bun.sleep(0);
+  expect(warns).toEqual([{ msg: "mcp server.close failed", fields: { error: "boom" } }]);
 });
