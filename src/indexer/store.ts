@@ -489,6 +489,16 @@ export async function openVaultStore(opts: OpenVaultStoreOptions): Promise<Vault
     }
   }
 
+  /**
+   * Scan every vector. Compaction moves all rows into the lossy IVF_PQ index,
+   * which kept under half of the true top 10 on a 34,713-chunk vault; the
+   * exact scan took 7 ms there.
+   * shortcut: linear scan, use the index with `refineFactor` past ~1M chunks.
+   */
+  function exactVectorSearch(queryVector: Float32Array): lancedb.VectorQuery {
+    return table.vectorSearch(queryVector).bypassVectorIndex();
+  }
+
   async function maybeBuildIndex(): Promise<void> {
     if (vectorIndexBuilt) return;
     return buildIndexSerialised(async () => {
@@ -561,7 +571,7 @@ export async function openVaultStore(opts: OpenVaultStoreOptions): Promise<Vault
     },
     async search(queryVector: Float32Array, searchOpts?: SearchOpts): Promise<SearchHit[]> {
       const limit = searchOpts?.limit ?? 20;
-      let q = table.vectorSearch(queryVector).limit(limit);
+      let q = exactVectorSearch(queryVector).limit(limit);
       // `starts_with` is the literal-prefix operator; using `LIKE` would
       // treat `_` and `%` as wildcards and a request for `notes_2026/`
       // would silently match `notesA2026/` etc. `sqlString` single-quote
@@ -584,7 +594,7 @@ export async function openVaultStore(opts: OpenVaultStoreOptions): Promise<Vault
 
       const runVector = async (): Promise<RankedHit[]> => {
         hybridOpts.hooks?.onVectorSearch?.();
-        let q = table.vectorSearch(queryVector).limit(perArm).withRowId();
+        let q = exactVectorSearch(queryVector).limit(perArm).withRowId();
         if (filterClause !== undefined) q = q.where(filterClause);
         const rows = (await q.toArray()) as Record<string, unknown>[];
         // Order by ascending `_distance` (closest first) with a stable

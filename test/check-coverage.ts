@@ -121,7 +121,7 @@ const uncoveredBaseline: Readonly<Record<string, readonly number[]>> = {
   "src/embeddings/index.ts": [73],
   "src/indexer/index.ts": [209],
   "src/indexer/pipeline.ts": [167, 168, 169, 171, 263],
-  "src/indexer/store.ts": [288, 289, 324, 325, 419, 437, 483, 695, 698, 699],
+  "src/indexer/store.ts": [288, 289, 324, 325, 419, 437, 483, 705, 708, 709],
   "src/mcp/resources.ts": [213],
   "src/mcp/tools/write_file.ts": [42, 52],
   "src/obsidian/spawn.ts": [121],

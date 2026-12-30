@@ -93,7 +93,7 @@ vector        fixed_size_list<float32, DIM>
 
 - `DIM` MUST be a constant per-provider (384 for default). Switching providers requires recreating the table; the indexer MUST detect a dimension mismatch on open and error out with a clear message naming both dims.
 - The chunker pipeline is versioned. The indexer MUST persist a `pipeline_version` integer alongside the LanceDB store (sidecar file `<DATA_DIR>/lancedb/.pipeline_version` is RECOMMENDED). On open, a mismatch between the on-disk version and the code's current version MUST trigger a full re-chunk + re-embed of every vault — drop the per-vault tables and rebuild from the working tree. This is how a chunker change ships safely without manual operator intervention.
-- A vector index MUST be created on `vector` once a vault has ≥ 256 rows.
+- A vector index MUST be created on `vector` once a vault has ≥ 256 rows. Search MUST bypass it: the index is lossy, and an exact scan takes milliseconds at vault size.
 - A full-text index MUST be created on `embed_text` once a vault has ≥ 256 rows. The tokenizer MUST be `simple` with `lowercase`, English `stem`, and `removeStopWords` enabled. See [Search relevance](#search-relevance) below.
 - Updates to a path MUST be performed as: `DELETE WHERE path = ?` then `INSERT` the new chunks. Updates MUST be transactional from the perspective of search (no partial result visible).
 

@@ -83,6 +83,50 @@ describe("indexer upkeep", () => {
     store.close();
   }, 30_000);
 
+  test("vector search stays exact after the store compacts", async () => {
+    const dim = 64;
+    const store = await openVaultStore({ dataDir: join(root, "exact"), slug: "v", dim });
+    let seed = 1;
+    const rand = (): number => {
+      seed = (seed * 48271) % 2147483647;
+      return seed / 2147483647 - 0.5;
+    };
+    const vector = (): Float32Array => Float32Array.from({ length: dim }, rand);
+    const rows = (path: string, n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        path,
+        chunkIndex: i,
+        headingPath: [],
+        text: `t${i}`,
+        embedText: `t${i}`,
+        frontmatter: {},
+        links: [],
+        tags: [],
+        mtimeMs: 1,
+        sha256: path,
+        vector: vector(),
+      }));
+    const all = [...rows("a.md", 300), ...rows("b.md", 1200)];
+    await store.upsert("a.md", all.slice(0, 300));
+    await store.upsert("b.md", all.slice(300));
+    await store.compact?.();
+    const distance = (a: Float32Array, b: Float32Array): number =>
+      a.reduce((sum, x, i) => sum + (x - (b[i] ?? 0)) ** 2, 0);
+    for (let n = 0; n < 5; n++) {
+      const query = vector();
+      const exact = [...all]
+        .sort((x, y) => distance(x.vector, query) - distance(y.vector, query))
+        .slice(0, 10)
+        .map((r) => `${r.path}#${r.chunkIndex}`);
+      const ids = (hits: readonly { path: string; chunkIndex: number }[]): string[] =>
+        hits.map((h) => `${h.path}#${h.chunkIndex}`);
+      expect(ids(await store.search(query, { limit: 10 }))).toEqual(exact);
+      const vectorArm = await store.searchHybrid(query, "", { mode: "vector", limit: 10 });
+      expect(ids(vectorArm).slice(0, 10)).toEqual(exact);
+    }
+    store.close();
+  }, 30_000);
+
   test("a failed compaction is logged and does not fail the write path", async () => {
     const lines: string[] = [];
     const logger = createLogger({ level: "warn", write: (l) => void lines.push(l) });
