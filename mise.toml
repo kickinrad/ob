@@ -4,4 +4,4 @@
 node = "22.18.0"
 bun = "latest"
 # obsidian-headless CLI — must match Dockerfile ARG OBSIDIAN_HEADLESS_VERSION.
-"npm:obsidian-headless" = "0.0.8"
+"npm:obsidian-headless" = "0.0.14"

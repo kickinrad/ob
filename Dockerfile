@@ -28,7 +28,7 @@ ARG BUN_VERSION=latest
 
 # obsidian-headless is pre-1.0; lock the exact patch and bump deliberately,
 # per change 0006's "Open Questions".
-ARG OBSIDIAN_HEADLESS_VERSION=0.0.8
+ARG OBSIDIAN_HEADLESS_VERSION=0.0.14
 
 # Git revision baked into the image's OCI labels. CI sets this to the 7-char
 # short SHA; local `docker build` falls back to "dev". Mirrors the
