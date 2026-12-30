@@ -18,6 +18,12 @@
 
 import { type Embedder, EmbedderError } from "./index.ts";
 
+/**
+ * ONNX defaults to one thread per physical core. On 12 cores that spent 3.5
+ * times the CPU of 2 threads for a third less wall time per batch.
+ */
+const SESSION_OPTIONS = { enableCpuMemArena: false, intraOpNumThreads: 2 };
+
 export interface TransformersDeps {
   /**
    * Override the pipeline loader. Default uses the real
@@ -63,7 +69,7 @@ export interface TransformersModule {
   readonly pipeline: (
     task: "feature-extraction",
     model: string,
-    opts: { cache_dir: string; device: "cpu"; session_options: { enableCpuMemArena: false } },
+    opts: { cache_dir: string; device: "cpu"; session_options: typeof SESSION_OPTIONS },
   ) => Promise<unknown>;
 }
 
@@ -84,7 +90,7 @@ export function realLoadPipeline(
       device: "cpu",
       // ONNX's CPU arena retains the high-water allocation across edit
       // batches. The vault server needs memory to return after each batch.
-      session_options: { enableCpuMemArena: false },
+      session_options: SESSION_OPTIONS,
     });
     return ((texts, opts) =>
       // biome-ignore lint/suspicious/noExplicitAny: pipeline call signature is `(input, options) => Promise<Tensor>`; we coerce because upstream typings do not narrow on options.
