@@ -237,7 +237,9 @@ fs unlink ───────────────────────�
 ## Constraints
 
 - The default embedder MUST run with no external network call after the initial model download.
-- The local embedder MUST cap each inference batch at 16 texts and recycle its worker after at most 8 batches so large notes and repeated edits cannot retain unbounded ONNX allocations.
+- The local embedder MUST cap each inference batch at 16 texts and recycle its worker after at most 8 batches so large notes and repeated edits cannot retain unbounded ONNX allocations. It MUST run ONNX on 2 threads: the default of one per physical core spends several times the CPU for little speed.
+- An upsert whose sha256 matches the stored fingerprint MUST stop before chunking, so the watcher event after an API write embeds nothing.
+- The store MUST be compacted before the startup scan and after every 100 writes, pruning table versions older than 10 minutes. Each write adds a fragment and every read opens all of them.
 - Per-call embedder latency MUST NOT block HTTP request handling — search is allowed to take whatever time the embedder needs (one call to embed the query), but indexing MUST happen on background tasks.
 - Memory: a single in-flight scan MUST NOT load the entire vault into memory. Files MUST be processed one at a time (with concurrency `n=4`).
 
@@ -261,3 +263,4 @@ fs unlink ───────────────────────�
 | 2026-05-03 | Chunker: flat-list-section heuristic + `embed_text` composition. Schema adds `embed_text` column. Pipeline-version sidecar drives full re-embed on chunker change. | [Change 0007](../../changes/0007-indexer-relevance.md) |
 | 2026-05-03 | New "Search relevance" section: hybrid retrieval (vector + FTS via RRF), MMR diversification, score threshold. Indexer interface gains `mode`, `threshold`, `mmrLambda`, `maxPerPath`. | [Change 0008](../../changes/0008-search-relevance.md) |
 | 2026-10-27 | Default embedder runs in a short-lived local Bun worker. New constraint: each inference batch holds at most 16 texts and the worker is recycled after at most 8 batches. Layout gains `isolated.ts` and `transformers-worker.ts`. | [Change 0018](../../changes/0018-embedder-memory.md) |
+| 2026-12-30 | Unchanged notes skip embedding, ONNX runs on 2 threads, and the store is compacted before the startup scan and every 100 writes. | — |

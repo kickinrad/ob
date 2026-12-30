@@ -104,6 +104,9 @@ export interface SearchHybridHooks {
   readonly onFtsSearch?: () => void;
 }
 
+/** Pruning spares recent versions that a running query may still read. */
+const VERSION_RETENTION_MS = 10 * 60_000;
+
 /** Modes for `searchHybrid`. */
 export type SearchMode = "hybrid" | "vector" | "fts";
 
@@ -188,6 +191,8 @@ export interface VaultStore {
    * rows so a fully-indexed vault doesn't report empty after restart.
    */
   fingerprints(): Promise<Map<string, PathFingerprint>>;
+  /** Merge small fragments, index new rows and prune old table versions. */
+  compact?(): Promise<void>;
   close(): void;
 }
 
@@ -761,6 +766,12 @@ export async function openVaultStore(opts: OpenVaultStoreOptions): Promise<Vault
         }
       }
       return out;
+    },
+    async compact(): Promise<void> {
+      // On the index-build chain: LanceDB rejects overlapping index commits.
+      await buildIndexSerialised(async () => {
+        await table.optimize({ cleanupOlderThan: new Date(Date.now() - VERSION_RETENTION_MS) });
+      });
     },
     close(): void {
       table.close();

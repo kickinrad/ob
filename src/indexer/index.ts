@@ -280,6 +280,8 @@ export async function startIndexer(cfg: Config, deps: IndexerDeps): Promise<Inde
         try {
           await runtime.watcher.ready();
           runtime.state = "scanning";
+          // First, because the scan looks up every note's fingerprint.
+          await pipeline.compact();
           await scanVaultImpl(
             root,
             async (file, _content, _sha) => {
