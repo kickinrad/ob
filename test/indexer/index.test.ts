@@ -222,6 +222,24 @@ describe("startIndexer round-trip", () => {
     await a;
   }, 20_000);
 
+  test("stop reaps an embedder-owned child exactly once", async () => {
+    const dataDir = tmpDataDir("embedder-stop");
+    const cfg = makeConfig({ dataDir });
+    mkdirSync(join(dataDir, "vaults", "v"), { recursive: true });
+    let stops = 0;
+    const embedder: Embedder = {
+      dim: 4,
+      embed: async (texts) => texts.map(() => new Float32Array(4)),
+      stop: async () => {
+        stops++;
+      },
+    };
+    const indexer = await startIndexer(cfg, { logger: silent(), embedder });
+    await indexer.stop();
+    await indexer.stop();
+    expect(stops).toBe(1);
+  });
+
   test("scenario: dimension mismatch on open names both dims", async () => {
     const dataDir = tmpDataDir("mm");
     const cfg = makeConfig({ dataDir });
@@ -282,6 +300,25 @@ describe("startIndexer round-trip", () => {
     const indexer = await startIndexer(cfg, { logger: silent(), embedder: e });
     cleanup.push(async () => indexer.stop());
     expect(warmupCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  test("warmup failure remains primary if embedder cleanup also fails", async () => {
+    const primary = new Error("warmup failed");
+    const embedder: Embedder = {
+      dim: 0,
+      embed: async () => {
+        throw primary;
+      },
+      stop: async () => {
+        throw new Error("cleanup failed");
+      },
+    };
+    await expect(
+      startIndexer(makeConfig({ dataDir: tmpDataDir("warmup-cleanup") }), {
+        logger: silent(),
+        embedder,
+      }),
+    ).rejects.toBe(primary);
   });
 
   test("warmup is skipped when embedder.dim is already known", async () => {

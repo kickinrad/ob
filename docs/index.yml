@@ -148,6 +148,13 @@ changes:
     status: complete
     depends_on: ["0015"]
   - id: "0018"
+    name: embedder-memory
+    path: changes/0018-embedder-memory.md
+    description: Default Transformers.js embedder runs with the ONNX CPU arena off, disposes output tensors, and moves inference into a recyclable Bun child that handles at most 8 batches of at most 16 texts; Transformers.js updated from 4.2.0 to 4.3.1.
+    spec: vault-indexer
+    status: complete
+    depends_on: ["0003"]
+  - id: "0018"
     name: mcp-read-only-annotations
     path: changes/0018-mcp-read-only-annotations.md
     description: The six read-only MCP tools (list_vaults, vault_status, list_files, read_file, list_folders, search) advertise annotations.readOnlyHint in tools/list so clients such as Claude Code can call them in plan mode.

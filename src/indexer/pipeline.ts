@@ -95,11 +95,16 @@ async function withStoreRetry<T>(
   throw lastErr;
 }
 
+/** Each write adds a table fragment, and every read opens all of them. */
+export const COMPACT_EVERY_WRITES = 100;
+
 export interface Pipeline {
   /** Process an upsert (initial scan or watcher add/change). */
   upsert(absPath: string, relPath: string): Promise<void>;
   /** Drop a file's chunks (watcher unlink or REST delete). */
   remove(relPath: string): Promise<void>;
+  /** Compact the store now. Failures are logged, never thrown. */
+  compact(): Promise<void>;
   /** Counter snapshot for `IndexerStatus`. */
   readonly counters: PipelineCounters;
   /**
@@ -288,6 +293,7 @@ export function buildPipeline(deps: PipelineDeps, opts: BuildPipelineOptions = {
   const batcher = new EmbedBatcher(deps.embedder, windowMs, maxChunks);
   const lockTails = new Map<string, Promise<unknown>>();
   let stopped = false;
+  let writesSinceCompact = 0;
 
   /**
    * Recompute `chunks` from the store after a write so the count tracks
@@ -301,6 +307,24 @@ export function buildPipeline(deps: PipelineDeps, opts: BuildPipelineOptions = {
       // Best-effort. A failed countRows() doesn't change correctness
       // since the next successful write will refresh it.
     }
+  }
+
+  async function compact(): Promise<void> {
+    writesSinceCompact = 0;
+    try {
+      await deps.store.compact?.();
+    } catch (e) {
+      // The rows are safe either way; the next interval tries again.
+      deps.logger.warn("indexer: store compaction failed", {
+        vault: deps.slug,
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  async function noteWrite(): Promise<void> {
+    writesSinceCompact++;
+    if (writesSinceCompact >= COMPACT_EVERY_WRITES) await compact();
   }
 
   const upsertImpl = async (absPath: string, relPath: string): Promise<void> => {
@@ -328,6 +352,14 @@ export function buildPipeline(deps: PipelineDeps, opts: BuildPipelineOptions = {
       // mtime gate. The watcher will catch up on the next change.
       mtimeMs = now();
     }
+    // Unchanged content is already indexed: an API write reindexes directly
+    // and its watcher event arrives here a moment later.
+    try {
+      if ((await deps.store.fingerprint(relPath))?.sha256 === sha) return;
+    } catch {
+      // Best-effort. Without a fingerprint the note is embedded again.
+    }
+    if (stopped) return;
     let chunks: Chunk[];
     try {
       chunks = chunkMarkdown(content, relPath);
@@ -400,6 +432,7 @@ export function buildPipeline(deps: PipelineDeps, opts: BuildPipelineOptions = {
     counters.documents.add(relPath);
     await refreshChunkCount();
     counters.lastIndexedAt = now();
+    await noteWrite();
   };
 
   const removeImpl = async (relPath: string): Promise<void> => {
@@ -418,6 +451,7 @@ export function buildPipeline(deps: PipelineDeps, opts: BuildPipelineOptions = {
     counters.documents.delete(relPath);
     await refreshChunkCount();
     counters.lastIndexedAt = now();
+    await noteWrite();
   };
 
   const upsert = (absPath: string, relPath: string): Promise<void> =>
@@ -428,6 +462,7 @@ export function buildPipeline(deps: PipelineDeps, opts: BuildPipelineOptions = {
   return {
     upsert,
     remove,
+    compact,
     counters,
     markStopped(): void {
       stopped = true;

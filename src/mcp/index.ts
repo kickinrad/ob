@@ -54,6 +54,7 @@
 
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { type Context, Hono } from "hono";
 import type { Indexer } from "../indexer/index.ts";
 import type { Logger } from "../log.ts";
@@ -98,6 +99,20 @@ export interface McpRoutesDeps extends VaultServiceDeps {
    * so they can assert the header without parsing the SDK's `randomUUID`.
    */
   readonly randomUUID?: () => string;
+  /** Server shutdown phases; see `McpShutdown`. */
+  readonly shutdown?: McpShutdown;
+}
+
+/**
+ * Two shutdown phases. When `started` aborts, every standalone GET event
+ * stream ends and new ones are refused: an idle stream would otherwise hold
+ * Bun's graceful `stop()` until the shutdown timeout. Requests in flight,
+ * tool calls included, keep running so Bun can drain them. When `drained`
+ * aborts, after `stop()` resolves, every session is closed.
+ */
+export interface McpShutdown {
+  readonly started: AbortSignal;
+  readonly drained: AbortSignal;
 }
 
 /**
@@ -247,6 +262,17 @@ function rejectMissingSession(c: Context): Response {
   );
 }
 
+function rejectNotInitialized(c: Context): Response {
+  return c.json(
+    {
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Bad Request: Server not initialized" },
+      id: null,
+    },
+    400,
+  );
+}
+
 function rejectUnknownSession(c: Context): Response {
   return c.json(
     {
@@ -255,6 +281,18 @@ function rejectUnknownSession(c: Context): Response {
       id: null,
     },
     404,
+  );
+}
+
+/** A new event stream asked for while the server drains for shutdown. */
+function rejectShuttingDown(c: Context): Response {
+  return c.json(
+    {
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Service Unavailable: server is shutting down" },
+      id: null,
+    },
+    503,
   );
 }
 
@@ -290,6 +328,44 @@ function rejectUnknownVault(c: Context, slug: string): Response {
   );
 }
 
+/** The slice of Bun's `Server` this module uses. */
+interface BunServerLike {
+  timeout?(request: Request, seconds: number): void;
+}
+
+function isEventStream(res: Response): boolean {
+  return (
+    res.status === 200 &&
+    res.body !== null &&
+    (res.headers.get("content-type") ?? "").startsWith("text/event-stream")
+  );
+}
+
+/** An SSE comment line, which clients ignore. */
+const OPEN_FRAME = new TextEncoder().encode(": open\n\n");
+
+/**
+ * Bun sends a streamed response's status line and headers but holds back the
+ * blank line that ends them until the first body byte. An idle event stream
+ * would never finish its headers, so a client waiting on them hangs. Writing
+ * one comment frame first completes the headers at once. Cancelling the
+ * returned body still cancels the SDK's stream through the pipe.
+ */
+function withOpenFrame(res: Response): Response {
+  const body = (res.body as ReadableStream<Uint8Array>).pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      start(controller): void {
+        controller.enqueue(OPEN_FRAME);
+      },
+    }),
+  );
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
+}
+
 /**
  * Build a Hono sub-app exposing `POST/GET/DELETE /mcp`. Mount on the main
  * app via `app.route("/mcp", buildMcpRoutes(deps))`.
@@ -303,6 +379,27 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
   const newSessionId = deps.randomUUID ?? ((): string => crypto.randomUUID());
   /** LRU-ordered by insertion: the first key is the least recently used. */
   const scopeSurfaces = new Map<string, McpSurface>();
+  deps.shutdown?.started.addEventListener(
+    "abort",
+    () => {
+      for (const { transport } of sessions.values()) transport.closeStandaloneSSEStream();
+    },
+    { once: true },
+  );
+  deps.shutdown?.drained.addEventListener(
+    "abort",
+    () => {
+      for (const [id, { transport }] of [...sessions]) {
+        transport.close().catch((e: unknown) => {
+          deps.logger?.warn("mcp session close failed", {
+            sessionId: id,
+            error: e instanceof Error ? e.message : String(e),
+          });
+        });
+      }
+    },
+    { once: true },
+  );
 
   /**
    * Resolve the scope carried by THIS request's URL, or the rejection
@@ -416,6 +513,19 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
   }
 
   /**
+   * Drop the pair BEFORE closing its server. `server.close()` closes the
+   * transport, whose `onclose` lands back here; with the pair already gone
+   * that re-entry is a no-op. Closing first recursed until the stack
+   * overflowed on SDK versions whose `transport.close()` has no closed guard.
+   */
+  function closeSession(id: string): void {
+    const pair = sessions.get(id);
+    if (pair === undefined) return;
+    sessions.delete(id);
+    disposeServer(pair.server);
+  }
+
+  /**
    * Create a fresh transport + server pair, register it under its session
    * id once `onsessioninitialized` fires, and bind the cleanup callbacks.
    * The pair is held in `sessions` until the SDK fires `onsessionclosed`
@@ -438,21 +548,14 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
       onsessioninitialized: (id: string): void => {
         sessions.set(id, { transport, server, scopeKey: key });
       },
-      onsessionclosed: (id: string): void => {
-        const pair = sessions.get(id);
-        if (pair !== undefined) disposeServer(pair.server);
-        sessions.delete(id);
-      },
+      onsessionclosed: closeSession,
     });
     transport.onclose = (): void => {
       // `sessionId` is set on the transport once initialization completes; if
       // the transport closes before that (e.g. an error before the first
       // response) there's nothing in the map to drop and no separate server
       // cleanup to do — the unbound `server` reference will be GC'd.
-      if (transport.sessionId === undefined) return;
-      const pair = sessions.get(transport.sessionId);
-      if (pair !== undefined) disposeServer(pair.server);
-      sessions.delete(transport.sessionId);
+      if (transport.sessionId !== undefined) closeSession(transport.sessionId);
     };
     transport.onerror = (e: Error): void => {
       deps.logger?.warn("mcp transport error", { error: e.message });
@@ -506,10 +609,16 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
         return rejectInvalidScope(c);
       }
     }
-    // No session id → assume `initialize`. We can't cheaply discriminate
-    // here without parsing the body, so we let the slow path through; if
-    // the body isn't `initialize` the SDK returns its 400 "Server not
-    // initialized" envelope on the freshly created transport.
+    // Newer clients probe with `server/discover` before they `initialize`, so
+    // answer any other sessionless request without building a server for it.
+    // An unparseable body goes on to the SDK, which owns that error.
+    const body: unknown = await c.req.raw
+      .clone()
+      .json()
+      .catch(() => undefined);
+    if (body !== undefined && ![body].flat().some((m) => isInitializeRequest(m))) {
+      return rejectNotInitialized(c);
+    }
     const transport = await createPair(resolved, key);
     return transport.handleRequest(c.req.raw);
   }
@@ -524,7 +633,16 @@ export function buildMcpRoutes(deps: McpRoutesDeps): Hono {
     const key = resolved === undefined ? undefined : scopeKey(resolved.scope);
     const pair = pairFor(sid, key);
     if (pair === undefined) return rejectUnknownSession(c);
-    return pair.transport.handleRequest(c.req.raw);
+    if (c.req.method === "GET" && deps.shutdown?.started.aborted === true) {
+      return rejectShuttingDown(c);
+    }
+    const res = await pair.transport.handleRequest(c.req.raw);
+    if (c.req.method !== "GET" || !isEventStream(res)) return res;
+    // An idle event stream is long-lived by design, so Bun's per-request
+    // idle timeout must not cut it. `c.env` is the `Bun.serve` server when
+    // Bun drives the app, and absent under `app.request`.
+    (c.env as BunServerLike | undefined)?.timeout?.(c.req.raw, 0);
+    return withOpenFrame(res);
   }
 
   /** Resolve the scope first; a rejection never reaches the handler. */

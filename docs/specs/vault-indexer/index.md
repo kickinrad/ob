@@ -9,7 +9,7 @@ In v1 the indexer covers Markdown only (`.md` / `.markdown`). Binary files (imag
 ## Background
 
 - LanceDB is an embedded vector store usable directly from TypeScript via `@lancedb/lancedb`. There is no separate database process.
-- For v1 the default embedder MUST be `Xenova/all-MiniLM-L6-v2` via `@huggingface/transformers` (Transformers.js), 384-dim, fully in-process. OpenAI-compatible HTTP embedders MUST be selectable via env (`EMBEDDING_PROVIDER=openai`).
+- For v1 the default embedder MUST be `Xenova/all-MiniLM-L6-v2` via `@huggingface/transformers` (Transformers.js), 384-dim, in a short-lived local Bun worker. OpenAI-compatible HTTP embedders MUST be selectable via env (`EMBEDDING_PROVIDER=openai`).
 - Related specs: [Architecture](../architecture/), [Obsidian Sync](../obsidian-sync/), [REST API](../rest-api/).
 
 ## Requirements
@@ -93,7 +93,7 @@ vector        fixed_size_list<float32, DIM>
 
 - `DIM` MUST be a constant per-provider (384 for default). Switching providers requires recreating the table; the indexer MUST detect a dimension mismatch on open and error out with a clear message naming both dims.
 - The chunker pipeline is versioned. The indexer MUST persist a `pipeline_version` integer alongside the LanceDB store (sidecar file `<DATA_DIR>/lancedb/.pipeline_version` is RECOMMENDED). On open, a mismatch between the on-disk version and the code's current version MUST trigger a full re-chunk + re-embed of every vault — drop the per-vault tables and rebuild from the working tree. This is how a chunker change ships safely without manual operator intervention.
-- A vector index MUST be created on `vector` once a vault has ≥ 256 rows.
+- A vector index MUST be created on `vector` once a vault has ≥ 256 rows. Search MUST bypass it: the index is lossy, and an exact scan takes milliseconds at vault size.
 - A full-text index MUST be created on `embed_text` once a vault has ≥ 256 rows. The tokenizer MUST be `simple` with `lowercase`, English `stem`, and `removeStopWords` enabled. See [Search relevance](#search-relevance) below.
 - Updates to a path MUST be performed as: `DELETE WHERE path = ?` then `INSERT` the new chunks. Updates MUST be transactional from the perspective of search (no partial result visible).
 
@@ -213,7 +213,9 @@ src/indexer/
   pipeline.ts    # path → chunks → vectors → upsert
 src/embeddings/
   index.ts        # provider selection from env
-  transformers.ts # local Xenova model
+  isolated.ts     # bounded batches and worker lifecycle
+  transformers-worker.ts # local model worker entry point
+  transformers.ts # local Xenova model and tensor disposal
   openai.ts       # OpenAI-compatible HTTP
 ```
 
@@ -235,6 +237,9 @@ fs unlink ───────────────────────�
 ## Constraints
 
 - The default embedder MUST run with no external network call after the initial model download.
+- The local embedder MUST cap each inference batch at 16 texts and recycle its worker after at most 8 batches so large notes and repeated edits cannot retain unbounded ONNX allocations. It MUST run ONNX on 2 threads: the default of one per physical core spends several times the CPU for little speed.
+- An upsert whose sha256 matches the stored fingerprint MUST stop before chunking, so the watcher event after an API write embeds nothing.
+- The store MUST be compacted before the startup scan and after every 100 writes, pruning table versions older than 10 minutes. Each write adds a fragment and every read opens all of them.
 - Per-call embedder latency MUST NOT block HTTP request handling — search is allowed to take whatever time the embedder needs (one call to embed the query), but indexing MUST happen on background tasks.
 - Memory: a single in-flight scan MUST NOT load the entire vault into memory. Files MUST be processed one at a time (with concurrency `n=4`).
 
@@ -257,3 +262,5 @@ fs unlink ───────────────────────�
 | 2026-05-03 | Initial spec created | — |
 | 2026-05-03 | Chunker: flat-list-section heuristic + `embed_text` composition. Schema adds `embed_text` column. Pipeline-version sidecar drives full re-embed on chunker change. | [Change 0007](../../changes/0007-indexer-relevance.md) |
 | 2026-05-03 | New "Search relevance" section: hybrid retrieval (vector + FTS via RRF), MMR diversification, score threshold. Indexer interface gains `mode`, `threshold`, `mmrLambda`, `maxPerPath`. | [Change 0008](../../changes/0008-search-relevance.md) |
+| 2026-10-27 | Default embedder runs in a short-lived local Bun worker. New constraint: each inference batch holds at most 16 texts and the worker is recycled after at most 8 batches. Layout gains `isolated.ts` and `transformers-worker.ts`. | [Change 0018](../../changes/0018-embedder-memory.md) |
+| 2026-12-30 | Unchanged notes skip embedding, ONNX runs on 2 threads, and the store is compacted before the startup scan and every 100 writes. | — |

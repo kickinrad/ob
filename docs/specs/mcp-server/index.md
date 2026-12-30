@@ -19,6 +19,7 @@ The MCP server exposes the same multi-vault CRUD and search surface as the REST 
   - `GET /mcp` — opens a long-lived server → client SSE stream for messages not tied to an in-flight request (server-initiated notifications, late tool results). MAY return `405 Method Not Allowed` if the server has nothing to push, but the implementation SHOULD support it.
   - `DELETE /mcp` — explicit session termination by the client.
 - The server MUST issue a session id in the `Mcp-Session-Id` response header on the first request of a session and MUST require that header on every subsequent request for the session.
+- A `POST` with no session id that is not `initialize` MUST get HTTP `400` with JSON-RPC error `-32000`, without building a server or logging a warning. Newer clients send `server/discover` this way before they fall back to `initialize`.
 - The server MUST NOT bind a separate port; it shares `HTTP_PORT`.
 - The server MUST emit `tools/list_changed` notifications only when vault membership actually changes (which today is only at startup; this is a forward hook).
 

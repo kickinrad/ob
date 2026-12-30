@@ -29,7 +29,7 @@ import { Hono } from "hono";
 import { type Config, DEFAULT_SYNC_HEALTH } from "../config/index.ts";
 import type { Indexer, IndexerStatus } from "../indexer/index.ts";
 import { type Logger, createLogger } from "../log.ts";
-import { buildMcpRoutes } from "../mcp/index.ts";
+import { type McpShutdown, buildMcpRoutes } from "../mcp/index.ts";
 import { type Supervisor, isAllRunning, unhealthyVaults } from "../obsidian/index.ts";
 import type { VaultDescriptor, VaultServiceDeps } from "../vault/files.ts";
 import { startingIndexerStatus } from "../vault/status.ts";
@@ -59,6 +59,8 @@ export interface HttpAppDeps {
   readonly config?: Config;
   /** Override default logger (tests). */
   readonly logger?: Logger;
+  /** Server shutdown phases for the MCP routes. */
+  readonly mcpShutdown?: McpShutdown;
 }
 
 function buildVaultLookup(cfg: Config): (slug: string) => VaultDescriptor | null {
@@ -136,7 +138,14 @@ export function buildHttpApp(deps: HttpAppDeps = {}): Hono {
     mountFolderRoutes(app, routeDeps);
     mountSearchRoutes(app, routeDeps);
     // Mount BEFORE the catch-all error handler / notFound below.
-    app.route("/mcp", buildMcpRoutes({ ...routeDeps, logger }));
+    app.route(
+      "/mcp",
+      buildMcpRoutes({
+        ...routeDeps,
+        logger,
+        ...(deps.mcpShutdown !== undefined && { shutdown: deps.mcpShutdown }),
+      }),
+    );
   }
 
   app.onError((err, c) => {
